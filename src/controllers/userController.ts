@@ -1,11 +1,14 @@
 import { type Request, type Response } from "express";
 import { Prisma } from "../generated/prisma/client.ts";
 import userService from "../services/userService.ts";
-import { UserCreateInput } from "../generated/prisma/models/User.ts";
+import { UserCreateInput, UserUpdateInput } from "../generated/prisma/models/User.ts";
 import passwordUtility from "../utils/password/passwordUtility.ts";
 import { CreateUserInputType } from "../schemas/user/createUser.ts";
 import jwtUtility from "../utils/jwt/jwtUtility.ts";
 import { LoginInputType } from "../schemas/user/login.ts";
+import { AuthRequest } from "../middlewares/auth.ts";
+import { UpdateUserInputType } from "../schemas/user/updateUser.ts";
+import { PrismaClientKnownRequestError } from "../generated/prisma/internal/prismaNamespace.ts";
 
 // userController 라는 이름의 "user"는
 // 경로 상에서 /user로 시작되는 요청이 들어오게 되는 곳이라서 userController임
@@ -16,6 +19,28 @@ import { LoginInputType } from "../schemas/user/login.ts";
 //           두번째 매개변수인 res 자리에는 앞으로 내보내야 하는 빈 택배상자가 들어옴
 
 // 컨트롤러 계층은 프로그램 내부에서 데이터를 조작하는 1차 일꾼
+
+const getMe = async (req: AuthRequest, res: Response) => {
+    try {
+        const user = req.user;
+        if (!user) {
+            return res.status(401).json({
+                message: "로그인이 필요한 서비스입니다.",
+            });
+        }
+        const userId = user.id;
+
+        const result = await userService.getUserById(userId);
+        res.status(200).json({
+            message: "사용자 정보 조회가 완료되었습니다.",
+            data: result,
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "사용자 정보 조회에 실패되었습니다.",
+        });
+    }
+};
 
 const createUser = async (req: Request, res: Response) => {
     // 1. 프론트엔드에서 보내온 정보를 편지에서 읽고
@@ -45,8 +70,8 @@ const createUser = async (req: Request, res: Response) => {
 
         // 위에서 이미 password라는 이름의 변수를 쓰고 있음
         // 구조분해할당을 하려고 하는데 -> 그래서 객체 안의 key 이름을 변수명으로 써서 구조분해할당을 해야되는데
-        //                              이미 쓰고 있는 상황이라 불가능함
-        //                              '이름을 바꿔서 쓰겠다'라고 password: 변수명  을 쓸 수 있음
+        //                            이미 쓰고 있는 상황이라 불가능함
+        //                            '이름을 바꿔서 쓰겠다'라고 password: 변수명  을 쓸 수 있음
         const { password: _, ...etc } = await userService.createUser(newUser);
 
         // 4. 회원 가입이 됐다는 내용으로 택배를 보내야 함
@@ -62,7 +87,7 @@ const createUser = async (req: Request, res: Response) => {
             // Prisma error 객체 내부에 code 항목 값이 "P2002"인 것은
             // 중복값이 있을 때의 에러코드임
             if (error.code === "P2002") {
-                const errorMessage: string = error.message;
+                const errorMessage = error.message;
 
                 if (errorMessage.includes("username")) {
                     res.status(409).json({ message: "이미 사용 중인 아이디입니다." });
@@ -85,14 +110,14 @@ const login = async (req: Request, res: Response) => {
     try {
         // login 이라는 기능은,
         // 들어온 비밀번호 값과 데이터베이스에서 조회해서 가져온 비밀번호 값을 비교하는 일
-        const { username, password }:LoginInputType = req.body;
+        const { username, password }: LoginInputType = req.body;
 
         const user = await userService.getUserByUsername(username);
         if (!user || user.deletedAt) {
             throw new Error("INVALID_CREDENTIALS");
         }
 
-        const isValid: boolean = await passwordUtility.verifyPassword(password, user.password); // 비밀번호 검증해서 맞으면 t, 틀리면 f
+        const isValid = await passwordUtility.verifyPassword(password, user.password); // 비밀번호 검증해서 맞으면 t, 틀리면 f
         if (!isValid) {
             throw new Error("INVALID_CREDENTIALS");
         }
@@ -117,9 +142,9 @@ const login = async (req: Request, res: Response) => {
             token,
         });
     } catch (error) {
-        if (error instanceof  Error) {
+        if (error instanceof Error) {
             if (error.message === "INVALID_CREDENTIALS") {
-                res.status(401).json({ message:"아이디 또는 비밀번호가 일치하지 않습니다." });
+                res.status(401).json({ message: "아이디 또는 비밀번호가 일치하지 않습니다." });
                 return;
             }
         }
@@ -129,9 +154,48 @@ const login = async (req: Request, res: Response) => {
     }
 };
 
-const updateUser = (req: Request, res: Response) => {};
+const updateUser = async (req: AuthRequest, res: Response) => {
+    try {
+        const user = req.user;
+        if (!user) {
+            return res.status(403).json({
+                message: "로그인이 필요한 서비스입니다.",
+            });
+        }
+        const userId = user.id;
+        const prev: UpdateUserInputType = req.body;
+
+        const input: UserUpdateInput = prev;
+
+        const result = await userService.updateUser(userId, input);
+        res.status(200).json({
+            message: "회원정보 수정이 완료되었습니다.",
+            data: result,
+        });
+    } catch (error) {
+        // 닉네임이 중복됐을 때
+        if (error instanceof PrismaClientKnownRequestError) {
+            if (error.code === "P2002") {
+                const errorMessage = error.message;
+
+                if (errorMessage.includes("nickname")) {
+                    return res.status(409).json({ message: "이미 사용 중인 닉네임입니다." });
+                }
+                if (errorMessage.includes("email")) {
+                    return res.status(409).json({ message: "이미 사용 중인 이메일입니다." });
+                }
+            }
+            if (error.code === "P2025") {
+                return res.status(404).json({ message: "사용자를 찾을 수 없습니다." });
+            }
+        }
+        console.log(error);
+        res.status(500).json({ message: "사용자 정보 수정이 실패되었습니다." });
+    }
+};
 
 export default {
+    getMe,
     createUser,
     login,
     updateUser,
